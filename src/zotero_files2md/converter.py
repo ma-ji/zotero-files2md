@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from threading import local
@@ -151,7 +152,7 @@ def get_pipeline_options(
     pipeline_options.do_picture_description = do_picture_description
     pipeline_options.do_formula_enrichment = True
     pipeline_options.do_code_enrichment = True
-    pipeline_options.ocr_options.force_full_page_ocr = force_full_page_ocr
+    _apply_full_page_ocr_option(pipeline_options.ocr_options, force_full_page_ocr)
     pipeline_options.table_structure_options.mode = TableFormerMode.ACCURATE
     pipeline_options.table_structure_options.do_cell_matching = True
     pipeline_options.images_scale = image_resolution_scale
@@ -161,6 +162,51 @@ def get_pipeline_options(
     )
     _configure_ocr_backend_for_device(pipeline_options, device, AcceleratorDevice)
     return pipeline_options
+
+
+def _apply_full_page_ocr_option(ocr_options: Any, force_full_page_ocr: bool) -> None:
+    """Configure full-page OCR across both newer (OcrMode) and legacy Docling APIs."""
+    if hasattr(ocr_options, "mode"):
+        try:
+            from docling.datamodel.pipeline_options import OcrMode
+        except ImportError:
+            OcrMode = None
+        if OcrMode is not None:
+            ocr_options.mode = (
+                OcrMode.FULL_PAGE if force_full_page_ocr else OcrMode.DEFAULT
+            )
+            return
+    ocr_options.force_full_page_ocr = force_full_page_ocr
+
+
+def _supported_option_fields(option_cls: Any) -> set[str] | None:
+    """Return accepted keyword field names for an options class, or None if unrestricted."""
+    model_fields = getattr(option_cls, "model_fields", None)
+    if isinstance(model_fields, dict):
+        return set(model_fields)
+
+    legacy_fields = getattr(option_cls, "__fields__", None)
+    if isinstance(legacy_fields, dict):
+        return set(legacy_fields)
+
+    try:
+        signature = inspect.signature(option_cls)
+    except (TypeError, ValueError):
+        return None
+
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return None
+
+    return {
+        name
+        for name, param in signature.parameters.items()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
 
 
 def _configure_ocr_backend_for_device(
@@ -179,12 +225,31 @@ def _configure_ocr_backend_for_device(
 
     backend, rapidocr_params = backend_choice
     current_ocr_options = pipeline_options.ocr_options
-    pipeline_options.ocr_options = RapidOcrOptions(
-        force_full_page_ocr=current_ocr_options.force_full_page_ocr,
-        bitmap_area_threshold=current_ocr_options.bitmap_area_threshold,
-        backend=backend,
-        rapidocr_params=rapidocr_params,
-    )
+    supported_fields = _supported_option_fields(RapidOcrOptions)
+
+    rapidocr_kwargs: dict[str, Any] = {
+        "backend": backend,
+        "rapidocr_params": rapidocr_params,
+    }
+    if (
+        supported_fields is None or "mode" in supported_fields
+    ) and hasattr(current_ocr_options, "mode"):
+        rapidocr_kwargs["mode"] = current_ocr_options.mode
+    elif hasattr(current_ocr_options, "force_full_page_ocr") and (
+        supported_fields is None or "force_full_page_ocr" in supported_fields
+    ):
+        rapidocr_kwargs["force_full_page_ocr"] = (
+            current_ocr_options.force_full_page_ocr
+        )
+
+    if hasattr(current_ocr_options, "bitmap_area_threshold") and (
+        supported_fields is None or "bitmap_area_threshold" in supported_fields
+    ):
+        rapidocr_kwargs["bitmap_area_threshold"] = (
+            current_ocr_options.bitmap_area_threshold
+        )
+
+    pipeline_options.ocr_options = RapidOcrOptions(**rapidocr_kwargs)
     logger.info(
         "Configured Docling OCR backend: rapidocr/%s (GPU-preferred).",
         backend,
