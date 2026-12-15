@@ -8,12 +8,14 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .output import ConsoleFormatter, configure_third_party_noise, should_use_color
 from .settings import ReferenceFolderName
 
 if TYPE_CHECKING:
     from .models import AttachmentMetadata
 
 LOGGER_NAME = "zotero_files2md"
+_EXPLICIT_LOG_LEVEL_CONFIGURED = False
 
 
 def get_logger() -> logging.Logger:
@@ -21,12 +23,59 @@ def get_logger() -> logging.Logger:
     logger = logging.getLogger(LOGGER_NAME)
     if not logger.handlers:
         handler = logging.StreamHandler()
-        formatter = logging.Formatter("%(levelname)s %(name)s - %(message)s")
-        handler.setFormatter(formatter)
+        handler.setFormatter(ConsoleFormatter(stream=handler.stream))
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
     logger.propagate = False
     return logger
+
+
+def configure_logging(level: int) -> logging.Logger:
+    """Set the package log level and configure third-party noise suppression."""
+    global _EXPLICIT_LOG_LEVEL_CONFIGURED
+    logger = get_logger()
+    logger.setLevel(level)
+    _EXPLICIT_LOG_LEVEL_CONFIGURED = True
+    configure_third_party_noise(debug=level <= logging.DEBUG)
+    return logger
+
+
+def sync_logging_for_export(logger: logging.Logger | None = None) -> tuple[int, bool]:
+    """Synchronize package/third-party logging for an export run.
+
+    When invoked programmatically (without going through the CLI), honors a
+    root logger explicitly configured at ``DEBUG`` (e.g. via
+    ``logging.basicConfig(level=logging.DEBUG)``).
+
+    Returns:
+        ``(effective_level, is_debug)`` for forwarding to spawned workers.
+    """
+    target = get_logger() if logger is None else logger
+    if not _EXPLICIT_LOG_LEVEL_CONFIGURED:
+        root = logging.getLogger()
+        if root.handlers and root.level != logging.NOTSET and root.level <= logging.DEBUG:
+            target.setLevel(logging.DEBUG)
+    effective_level = target.getEffectiveLevel()
+    is_debug = effective_level <= logging.DEBUG
+    configure_third_party_noise(debug=is_debug)
+    return effective_level, is_debug
+
+
+def configure_worker_logging(level: int = logging.INFO) -> None:
+    """Configure logging and warning filters inside a spawned worker process."""
+    logger = get_logger()
+    logger.setLevel(level)
+    configure_third_party_noise(debug=level <= logging.DEBUG)
+
+
+def logger_uses_color(logger: logging.Logger | None = None) -> bool:
+    """Return True if the package logger writes to an ANSI-capable stream."""
+    target = get_logger() if logger is None else logger
+    for handler in target.handlers:
+        stream = getattr(handler, "stream", None)
+        if stream is not None:
+            return should_use_color(stream)
+    return should_use_color()
 
 
 _slug_cleanup = re.compile(r"[^A-Za-z0-9._-]+")
