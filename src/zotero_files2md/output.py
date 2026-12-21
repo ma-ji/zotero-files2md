@@ -288,17 +288,26 @@ def format_export_header(
     ocr_mode = "full-page" if settings.force_full_page_ocr else "auto"
     max_workers = str(settings.max_workers) if settings.max_workers else "auto"
 
+    docling_parts = [
+        f"ocr={ocr_mode}",
+        f"scale={settings.image_resolution_scale}",
+        f"images={settings.image_processing}",
+        f"table={settings.table_mode}",
+        f"page_sections={settings.page_sections}",
+        f"picture_desc={settings.do_picture_description}",
+    ]
+    if not settings.do_formula_enrichment:
+        docling_parts.append("formula=False")
+    if not settings.do_code_enrichment:
+        docling_parts.append("code=False")
+
     return [
         f"{title} | {target}",
         (
             f"  Filters : {settings.describe_filters()} | "
             f"overwrite={settings.overwrite} | dry_run={settings.dry_run}"
         ),
-        (
-            f"  Docling : ocr={ocr_mode} | scale={settings.image_resolution_scale} | "
-            f"images={settings.image_processing} | page_sections={settings.page_sections} | "
-            f"picture_desc={settings.do_picture_description}"
-        ),
+        f"  Docling : {' | '.join(docling_parts)}",
         (
             f"  Workers : multi_gpu={settings.use_multi_gpu} | "
             f"workers_per_gpu={settings.workers_per_gpu} | max_workers={max_workers}"
