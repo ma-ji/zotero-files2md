@@ -10,9 +10,11 @@ import typer
 
 from .output import should_use_color
 from .settings import (
+    DEFAULT_EXCLUDED_EXTENSIONS,
     ExportSettings,
     LibraryType,
     ReferenceFolderName,
+    TableMode,
     parse_collection_output_pairs,
 )
 from .utils import configure_logging
@@ -77,9 +79,30 @@ def export_command(
         "-t",
         help="Filter by tag name (multiple allowed).",
     ),
+    content_type: List[str] = typer.Option(
+        None,
+        "--content-type",
+        help="Only include attachments matching MIME type (repeatable).",
+    ),
+    extension: List[str] = typer.Option(
+        None,
+        "--extension",
+        "-e",
+        help="Only include attachments with these file extensions (repeatable, e.g. pdf).",
+    ),
+    exclude_extension: List[str] = typer.Option(
+        None,
+        "--exclude-extension",
+        help="Additional file extensions to exclude before downloading (repeatable).",
+    ),
+    no_default_excludes: bool = typer.Option(
+        False,
+        "--no-default-excludes",
+        help="Disable the built-in archive/binary extension exclusion list.",
+    ),
     limit: Optional[int] = typer.Option(
         None,
-        help="Limit the number of attachments to export.",
+        help="Limit the number of new attachments to export.",
     ),
     chunk_size: int = typer.Option(
         100,
@@ -123,6 +146,27 @@ def export_command(
         "--do-picture-description",
         help="Enable GenAI picture description (slower).",
     ),
+    formula_enrichment: bool = typer.Option(
+        True,
+        "--formula-enrichment/--no-formula-enrichment",
+        help="Enable Docling formula/LaTeX enrichment (enabled by default).",
+    ),
+    code_enrichment: bool = typer.Option(
+        True,
+        "--code-enrichment/--no-code-enrichment",
+        help="Enable Docling code block enrichment (enabled by default).",
+    ),
+    table_mode: TableMode = typer.Option(
+        "accurate",
+        "--table-mode",
+        case_sensitive=False,
+        help="Docling TableFormer mode: 'accurate' or 'fast'.",
+    ),
+    docling_threads: Optional[int] = typer.Option(
+        None,
+        "--docling-threads",
+        help="CPU threads per Docling worker (default auto-scaled to avoid oversubscription).",
+    ),
     image_resolution_scale: float = typer.Option(
         4.0,
         "--image-resolution-scale",
@@ -156,6 +200,16 @@ def export_command(
         "--use-multi-gpu/--no-use-multi-gpu",
         help="Distribute processing across available GPUs.",
     ),
+    state: bool = typer.Option(
+        True,
+        "--state/--no-state",
+        help="Use incremental Zotero sync manifest (since=<version>) in user cache.",
+    ),
+    state_file: Optional[str] = typer.Option(
+        None,
+        "--state-file",
+        help="Override path to the incremental sync state manifest JSON.",
+    ),
     log_level: str = typer.Option(
         "info",
         "--log-level",
@@ -169,6 +223,12 @@ def export_command(
         raise typer.BadParameter(f"Invalid log level: {log_level}")
     _configure_logging(level)
 
+    resolved_excludes = (
+        set(exclude_extension or ())
+        if no_default_excludes
+        else set(DEFAULT_EXCLUDED_EXTENSIONS) | set(exclude_extension or ())
+    )
+
     try:
         settings = ExportSettings.from_cli_args(
             api_key=api_key,
@@ -177,14 +237,23 @@ def export_command(
             output_dir=output_dir,
             collections=collection,
             tags=tag,
+            content_types=content_type,
+            allowed_extensions=extension,
+            excluded_extensions=resolved_excludes,
             overwrite=overwrite,
             dry_run=dry_run,
             limit=limit,
             chunk_size=chunk_size,
             max_workers=max_workers,
             workers_per_gpu=workers_per_gpu,
+            use_state=state,
+            state_file=state_file,
             force_full_page_ocr=force_full_page_ocr,
             do_picture_description=do_picture_description,
+            do_formula_enrichment=formula_enrichment,
+            do_code_enrichment=code_enrichment,
+            table_mode=table_mode.lower(),  # type: ignore[arg-type]
+            docling_num_threads=docling_threads,
             image_resolution_scale=image_resolution_scale,
             image_processing=image_processing,
             page_sections=page_sections,
@@ -237,9 +306,30 @@ def export_batch_command(
         "-t",
         help="Filter by tag name (multiple allowed).",
     ),
+    content_type: List[str] = typer.Option(
+        None,
+        "--content-type",
+        help="Only include attachments matching MIME type (repeatable).",
+    ),
+    extension: List[str] = typer.Option(
+        None,
+        "--extension",
+        "-e",
+        help="Only include attachments with these file extensions (repeatable, e.g. pdf).",
+    ),
+    exclude_extension: List[str] = typer.Option(
+        None,
+        "--exclude-extension",
+        help="Additional file extensions to exclude before downloading (repeatable).",
+    ),
+    no_default_excludes: bool = typer.Option(
+        False,
+        "--no-default-excludes",
+        help="Disable the built-in archive/binary extension exclusion list.",
+    ),
     limit: Optional[int] = typer.Option(
         None,
-        help="Limit the number of attachments to export (applies per collection).",
+        help="Limit the number of new attachments to export (applies per collection).",
     ),
     chunk_size: int = typer.Option(
         100,
@@ -283,6 +373,27 @@ def export_batch_command(
         "--do-picture-description",
         help="Enable GenAI picture description (slower).",
     ),
+    formula_enrichment: bool = typer.Option(
+        True,
+        "--formula-enrichment/--no-formula-enrichment",
+        help="Enable Docling formula/LaTeX enrichment (enabled by default).",
+    ),
+    code_enrichment: bool = typer.Option(
+        True,
+        "--code-enrichment/--no-code-enrichment",
+        help="Enable Docling code block enrichment (enabled by default).",
+    ),
+    table_mode: TableMode = typer.Option(
+        "accurate",
+        "--table-mode",
+        case_sensitive=False,
+        help="Docling TableFormer mode: 'accurate' or 'fast'.",
+    ),
+    docling_threads: Optional[int] = typer.Option(
+        None,
+        "--docling-threads",
+        help="CPU threads per Docling worker (default auto-scaled to avoid oversubscription).",
+    ),
     image_resolution_scale: float = typer.Option(
         4.0,
         "--image-resolution-scale",
@@ -316,6 +427,16 @@ def export_batch_command(
         "--use-multi-gpu/--no-use-multi-gpu",
         help="Distribute processing across available GPUs.",
     ),
+    state: bool = typer.Option(
+        True,
+        "--state/--no-state",
+        help="Use incremental Zotero sync manifest (since=<version>) in user cache.",
+    ),
+    state_file: Optional[str] = typer.Option(
+        None,
+        "--state-file",
+        help="Override path to the incremental sync state manifest JSON.",
+    ),
     log_level: str = typer.Option(
         "info",
         "--log-level",
@@ -328,6 +449,12 @@ def export_batch_command(
     if level not in LOG_LEVELS:
         raise typer.BadParameter(f"Invalid log level: {log_level}")
     _configure_logging(level)
+
+    resolved_excludes = (
+        set(exclude_extension or ())
+        if no_default_excludes
+        else set(DEFAULT_EXCLUDED_EXTENSIONS) | set(exclude_extension or ())
+    )
 
     try:
         collection_output_dirs = parse_collection_output_pairs(collection_output)
@@ -342,14 +469,23 @@ def export_batch_command(
             output_dir=first_output_dir,
             collections=[],
             tags=tag,
+            content_types=content_type,
+            allowed_extensions=extension,
+            excluded_extensions=resolved_excludes,
             overwrite=overwrite,
             dry_run=dry_run,
             limit=limit,
             chunk_size=chunk_size,
             max_workers=max_workers,
             workers_per_gpu=workers_per_gpu,
+            use_state=state,
+            state_file=state_file,
             force_full_page_ocr=force_full_page_ocr,
             do_picture_description=do_picture_description,
+            do_formula_enrichment=formula_enrichment,
+            do_code_enrichment=code_enrichment,
+            table_mode=table_mode.lower(),  # type: ignore[arg-type]
+            docling_num_threads=docling_threads,
             image_resolution_scale=image_resolution_scale,
             image_processing=image_processing,
             page_sections=page_sections,

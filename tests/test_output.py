@@ -41,6 +41,7 @@ def _make_settings(tmp_path: Path, **overrides) -> ExportSettings:
         "output_dir": tmp_path / "out",
         "use_multi_gpu": False,
         "max_workers": 1,
+        "use_state": False,
     }
     params.update(overrides)
     return ExportSettings(**params)

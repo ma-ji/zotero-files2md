@@ -5,6 +5,8 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +20,7 @@ from .output import (
     relative_display_path,
     summarize_exception,
 )
-from .settings import ExportSettings
+from .settings import ExportSettings, TableMode
 from .utils import compute_output_path, ensure_directory, get_logger
 
 logger = get_logger()
@@ -30,12 +32,37 @@ SECTION_MARKER_PREFIX = "[[[PAGE:"
 SECTION_MARKER_SUFFIX = "]]]"
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically via a sibling temporary file."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def convert_attachment_to_markdown(
     attachment: AttachmentMetadata,
     file_path: Path,
     settings: ExportSettings,
     *,
     emit_logs: bool = True,
+    force_overwrite: bool = False,
 ) -> "ConversionResult":
     """Convert a Zotero attachment to a Markdown file using Docling.
 
@@ -46,6 +73,8 @@ def convert_attachment_to_markdown(
         emit_logs: When True, emit per-attachment status logs directly. Batch
             orchestrators can pass False to log ``[i/N]`` progress lines in the
             coordinator process instead.
+        force_overwrite: When True, overwrite an existing output file even if
+            ``settings.overwrite`` is False (e.g., when remote content changed).
 
     Returns:
         A :class:`ConversionResult` describing the export outcome.
@@ -67,7 +96,7 @@ def convert_attachment_to_markdown(
         settings.output_dir,
     )
 
-    if output_path.exists() and not settings.overwrite:
+    if output_path.exists() and not settings.overwrite and not force_overwrite:
         if emit_logs:
             logger.info(
                 "↷ %s — skipped (already exists)",
@@ -156,7 +185,7 @@ def convert_attachment_to_markdown(
                 elapsed_seconds=time.perf_counter() - started,
             )
     try:
-        output_path.write_bytes(markdown.encode("utf-8"))
+        _atomic_write_bytes(output_path, markdown.encode("utf-8"))
         elapsed = time.perf_counter() - started
         if emit_logs:
             retry_note = " [CPU retry]" if retried_on_cpu else ""
@@ -213,6 +242,11 @@ def get_pipeline_options(
     image_resolution_scale: float,
     device: AcceleratorDevice | None = None,
     num_threads: int = 4,
+    *,
+    generate_picture_images: bool = True,
+    do_formula_enrichment: bool = True,
+    do_code_enrichment: bool = True,
+    table_mode: TableMode = "accurate",
 ) -> PdfPipelineOptions:
     from docling.datamodel.pipeline_options import (
         AcceleratorDevice,
@@ -225,12 +259,14 @@ def get_pipeline_options(
         device = AcceleratorDevice.AUTO
 
     pipeline_options = PdfPipelineOptions()
-    pipeline_options.generate_picture_images = True
+    pipeline_options.generate_picture_images = generate_picture_images
     pipeline_options.do_picture_description = do_picture_description
-    pipeline_options.do_formula_enrichment = True
-    pipeline_options.do_code_enrichment = True
+    pipeline_options.do_formula_enrichment = do_formula_enrichment
+    pipeline_options.do_code_enrichment = do_code_enrichment
     _apply_full_page_ocr_option(pipeline_options.ocr_options, force_full_page_ocr)
-    pipeline_options.table_structure_options.mode = TableFormerMode.ACCURATE
+    pipeline_options.table_structure_options.mode = (
+        TableFormerMode.FAST if table_mode == "fast" else TableFormerMode.ACCURATE
+    )
     pipeline_options.table_structure_options.do_cell_matching = True
     pipeline_options.images_scale = image_resolution_scale
 
@@ -400,10 +436,20 @@ def _render_markdown(
     if device is None:
         device = _resolve_docling_device(settings, AcceleratorDevice)
 
+    generate_picture_images = (
+        settings.image_processing == "embed" or settings.do_picture_description
+    )
+    num_threads = settings.docling_num_threads or 4
+
     cache_key = (
         settings.force_full_page_ocr,
         settings.do_picture_description,
         settings.image_resolution_scale,
+        generate_picture_images,
+        settings.do_formula_enrichment,
+        settings.do_code_enrichment,
+        settings.table_mode,
+        num_threads,
         device,
     )
     cached_key = getattr(_converter_local, "key", None)
@@ -415,6 +461,11 @@ def _render_markdown(
             do_picture_description=settings.do_picture_description,
             image_resolution_scale=settings.image_resolution_scale,
             device=device,
+            num_threads=num_threads,
+            generate_picture_images=generate_picture_images,
+            do_formula_enrichment=settings.do_formula_enrichment,
+            do_code_enrichment=settings.do_code_enrichment,
+            table_mode=settings.table_mode,
         )
         converter = DocumentConverter(
             format_options={

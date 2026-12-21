@@ -21,6 +21,9 @@ class AttachmentMetadata:
     tags: tuple[str, ...] = field(default_factory=tuple)
     date_added: datetime | None = None
     date_modified: datetime | None = None
+    content_type: str | None = None
+    md5: str | None = None
+    version: int | None = None
 
     def as_info(self) -> Mapping[str, object]:
         """Return a serialisable mapping of core metadata."""
@@ -37,6 +40,9 @@ class AttachmentMetadata:
             "date_modified": self.date_modified.isoformat()
             if self.date_modified
             else None,
+            "content_type": self.content_type,
+            "md5": self.md5,
+            "version": self.version,
         }
 
     @property
