@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import gc
 import inspect
+import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import local
 from typing import Any, Literal
 
 from .models import AttachmentMetadata
+from .output import (
+    format_duration,
+    format_failure_target,
+    relative_display_path,
+    summarize_exception,
+)
 from .settings import ExportSettings
 from .utils import compute_output_path, ensure_directory, get_logger
 
@@ -26,6 +34,8 @@ def convert_attachment_to_markdown(
     attachment: AttachmentMetadata,
     file_path: Path,
     settings: ExportSettings,
+    *,
+    emit_logs: bool = True,
 ) -> "ConversionResult":
     """Convert a Zotero attachment to a Markdown file using Docling.
 
@@ -33,10 +43,14 @@ def convert_attachment_to_markdown(
         attachment: Attachment metadata describing the file to convert.
         file_path: Path to a local file downloaded from the Zotero API.
         settings: Export configuration specifying output directory and options.
+        emit_logs: When True, emit per-attachment status logs directly. Batch
+            orchestrators can pass False to log ``[i/N]`` progress lines in the
+            coordinator process instead.
 
     Returns:
         A :class:`ConversionResult` describing the export outcome.
     """
+    started = time.perf_counter()
     logger.debug(
         "Converting attachment %s using file %s", attachment.attachment_key, file_path
     )
@@ -46,21 +60,40 @@ def convert_attachment_to_markdown(
         settings.output_dir,
         settings.reference_folder_name,
     )
+    item_label = format_failure_target(
+        attachment.attachment_key,
+        attachment.filename,
+        output_path,
+        settings.output_dir,
+    )
 
     if output_path.exists() and not settings.overwrite:
-        logger.info("Skipping existing file: %s", output_path)
+        if emit_logs:
+            logger.info(
+                "↷ %s — skipped (already exists)",
+                relative_display_path(output_path, settings.output_dir),
+            )
         return ConversionResult(
             source=file_path,
             output=output_path,
             status="skipped",
+            attachment_key=attachment.attachment_key,
+            item_label=item_label,
+            error="already exists",
         )
 
     if settings.dry_run:
-        logger.info("[dry-run] Would write %s", output_path)
+        if emit_logs:
+            logger.info(
+                "• %s (dry-run)",
+                relative_display_path(output_path, settings.output_dir),
+            )
         return ConversionResult(
             source=file_path,
             output=output_path,
             status="dry-run",
+            attachment_key=attachment.attachment_key,
+            item_label=item_label,
         )
 
     ensure_directory(output_path.parent)
@@ -69,13 +102,15 @@ def convert_attachment_to_markdown(
         msg = f"File not found for conversion: {file_path}"
         raise FileNotFoundError(msg)
 
+    retried_on_cpu = False
     try:
         markdown = _render_markdown(file_path, settings)
     except Exception as exc:
         if _is_cuda_oom(exc):
+            retried_on_cpu = True
             logger.warning(
-                "CUDA out-of-memory while converting %s; retrying conversion on CPU.",
-                file_path,
+                "CUDA out-of-memory on %s; retrying on CPU.",
+                item_label,
             )
             _reset_converter_cache()
             _free_torch_memory()
@@ -86,38 +121,75 @@ def convert_attachment_to_markdown(
                     file_path, settings, device=AcceleratorDevice.CPU
                 )
             except Exception as retry_exc:
-                logger.error(
-                    "Error converting %s after CPU retry: %s",
-                    file_path,
-                    retry_exc,
-                    exc_info=True,
-                )
+                reason = f"after CPU retry: {summarize_exception(retry_exc)}"
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Full traceback for %s (CPU retry):",
+                        item_label,
+                        exc_info=True,
+                    )
+                if emit_logs:
+                    logger.error("%s — %s", item_label, reason)
                 return ConversionResult(
                     source=file_path,
                     output=output_path,
-                    status="skipped",
+                    status="failed",
+                    attachment_key=attachment.attachment_key,
+                    item_label=item_label,
+                    error=reason,
+                    elapsed_seconds=time.perf_counter() - started,
+                    retried_on_cpu=True,
                 )
         else:
-            logger.error("Error converting %s: %s", file_path, exc, exc_info=True)
+            reason = summarize_exception(exc)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Full traceback for %s:", item_label, exc_info=True)
+            if emit_logs:
+                logger.error("%s — %s", item_label, reason)
             return ConversionResult(
                 source=file_path,
                 output=output_path,
-                status="skipped",
+                status="failed",
+                attachment_key=attachment.attachment_key,
+                item_label=item_label,
+                error=reason,
+                elapsed_seconds=time.perf_counter() - started,
             )
     try:
         output_path.write_bytes(markdown.encode("utf-8"))
-        logger.info("Wrote %s", output_path)
+        elapsed = time.perf_counter() - started
+        if emit_logs:
+            retry_note = " [CPU retry]" if retried_on_cpu else ""
+            logger.info(
+                "✓ %s (%s)%s",
+                relative_display_path(output_path, settings.output_dir),
+                format_duration(elapsed),
+                retry_note,
+            )
     except Exception as exc:
-        logger.error("Error converting %s: %s", file_path, exc, exc_info=True)
+        reason = f"write failed: {summarize_exception(exc)}"
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Full traceback while writing %s:", output_path, exc_info=True)
+        if emit_logs:
+            logger.error("%s — %s", item_label, reason)
         return ConversionResult(
             source=file_path,
             output=output_path,
-            status="skipped",
+            status="failed",
+            attachment_key=attachment.attachment_key,
+            item_label=item_label,
+            error=reason,
+            elapsed_seconds=time.perf_counter() - started,
+            retried_on_cpu=retried_on_cpu,
         )
     return ConversionResult(
         source=file_path,
         output=output_path,
         status="converted",
+        attachment_key=attachment.attachment_key,
+        item_label=item_label,
+        elapsed_seconds=elapsed,
+        retried_on_cpu=retried_on_cpu,
     )
 
 
@@ -127,7 +199,12 @@ class ConversionResult:
 
     source: Path
     output: Path
-    status: Literal["converted", "skipped", "dry-run"]
+    status: Literal["converted", "skipped", "failed", "dry-run"]
+    attachment_key: str = ""
+    item_label: str = ""
+    error: str | None = None
+    elapsed_seconds: float = 0.0
+    retried_on_cpu: bool = False
 
 
 def get_pipeline_options(
@@ -250,7 +327,7 @@ def _configure_ocr_backend_for_device(
         )
 
     pipeline_options.ocr_options = RapidOcrOptions(**rapidocr_kwargs)
-    logger.info(
+    logger.debug(
         "Configured Docling OCR backend: rapidocr/%s (GPU-preferred).",
         backend,
     )

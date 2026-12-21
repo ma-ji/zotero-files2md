@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import List, Optional
 
 import typer
 
+from .output import should_use_color
 from .settings import (
     ExportSettings,
     LibraryType,
     ReferenceFolderName,
     parse_collection_output_pairs,
 )
-from .utils import get_logger
+from .utils import configure_logging
 
 app = typer.Typer(
     add_completion=False,
@@ -33,8 +35,7 @@ LOG_LEVELS = {
 
 
 def _configure_logging(level: str) -> None:
-    logger = get_logger()
-    logger.setLevel(LOG_LEVELS[level])
+    configure_logging(LOG_LEVELS[level])
 
 
 @app.command("export")
@@ -198,16 +199,7 @@ def export_command(
     summary = export_library(settings)
 
     typer.echo("")
-    typer.echo("Export summary:")
-    typer.echo(f"  Processed attachments: {summary.processed}")
-    typer.echo(f"  Converted:            {summary.converted}")
-    typer.echo(f"  Skipped:              {summary.skipped}")
-    typer.echo(f"  Dry-run:              {summary.dry_run}")
-
-    if summary.output_paths:
-        typer.echo("\nOutput files:")
-        for path in summary.output_paths:
-            typer.echo(f"  {path}")
+    typer.echo(summary.format_summary(use_color=should_use_color(sys.stdout)))
 
 
 @app.command("export-batch")
@@ -372,20 +364,7 @@ def export_batch_command(
     batch_summary = export_collections(base_settings, collection_output_dirs)
 
     typer.echo("")
-    typer.echo("Batch export summary:")
-    typer.echo(f"  Runs:                 {len(batch_summary.runs)}")
-    typer.echo(f"  Processed attachments: {batch_summary.processed}")
-    typer.echo(f"  Converted:            {batch_summary.converted}")
-    typer.echo(f"  Skipped:              {batch_summary.skipped}")
-    typer.echo(f"  Dry-run:              {batch_summary.dry_run}")
-
-    for run in batch_summary.runs:
-        typer.echo("")
-        typer.echo(f"Collection {run.collection_key} -> {run.output_dir}")
-        typer.echo(f"  Processed attachments: {run.summary.processed}")
-        typer.echo(f"  Converted:            {run.summary.converted}")
-        typer.echo(f"  Skipped:              {run.summary.skipped}")
-        typer.echo(f"  Dry-run:              {run.summary.dry_run}")
+    typer.echo(batch_summary.format_summary(use_color=should_use_color(sys.stdout)))
 
 
 def main() -> None:
